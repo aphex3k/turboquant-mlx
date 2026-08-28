@@ -1,4 +1,18 @@
 #!/bin/sh
-#/Users/michaelhspecialtyproduce.com/.local/bin/turboquant-plus-tqp-v0.3.0/llama-server --model /Users/michaelhspecialtyproduce.com/Projects/gemma-4-26B-A4B-it-qat-tq4_1s-GGUF-v2.gguf --temp 1.0 --top-p 0.95 --top-k 64 --host 127.0.0.1 --port 11435 --cache-type-k q8_0 --cache-type-v turbo3 --ctx-size 262144 --flash-attn on --mlock --slot-save-path /tmp/ --ctx-checkpoints 8
-source .venv/bin/activate
-python3 scripts/run_server.py --model "mlx-community/gemma-4-26B-A4B-it-qat-OptiQ-4bit" --port 11435
+set -e
+cd "$(dirname "$0")"
+
+if [ ! -x .venv/bin/python ]; then
+  python3 -m venv .venv
+fi
+
+.venv/bin/python -m pip install -e .
+exec .venv/bin/python scripts/run_server.py \
+  --model "mlx-community/NVIDIA-Nemotron-3.5-Lightning-30B-A3B-4bit" \
+  --port 11435 \
+  --prompt-concurrency 1 \
+  --decode-concurrency 1
+
+#  --model "mlx-community/unsloth-gemma-4-26B-A4B-it-qat-oQ4" \
+#  --model "mlx-community/Qwen3.8-27B-4bit" \
+
