@@ -1,4 +1,8 @@
+import json
 import math
+import re
+import threading
+import uuid
 import mlx.core as mx
 
 class TurboQuantKVCache:
@@ -297,13 +301,555 @@ class TurboQuantKVCache:
             
         return total_bytes
 
+_MISTRAL_REPO_MARKERS = ("mistral", "devstral", "mixtral")
+
+
+def _is_mistral_repo(path_or_hf_repo) -> bool:
+    lowered = str(path_or_hf_repo or "").lower()
+    return any(marker in lowered for marker in _MISTRAL_REPO_MARKERS)
+
+
+def _prepare_tokenizer_config(path_or_hf_repo, tokenizer_config):
+    """Tokenizer kwargs for mlx_lm.load.
+
+    Non-Mistral local models get ``fix_mistral_regex=False`` to silence
+    Transformers' false-positive warning. Real Mistral/Devstral tokenizers
+    need the regex fix, and mlx-lm only infers the Mistral tool parser when
+    ``chat_template`` is a string — Transformers 5 can leave it as a dict,
+    so we pin ``tool_parser_type`` for those repos.
+    """
+    tokenizer_config = dict(tokenizer_config or {})
+    if _is_mistral_repo(path_or_hf_repo):
+        tokenizer_config.setdefault("fix_mistral_regex", True)
+        tokenizer_config.setdefault("tool_parser_type", "mistral")
+    else:
+        tokenizer_config.setdefault("fix_mistral_regex", False)
+    return tokenizer_config
+
+
+def _tool_schema_names(tools):
+    names = []
+    if not tools:
+        return names
+    for tool in tools:
+        if isinstance(tool, str):
+            names.append(tool)
+            continue
+        if not isinstance(tool, dict):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        name = fn.get("name") if isinstance(fn, dict) else None
+        if isinstance(name, str) and name:
+            names.append(name)
+    return names
+
+
+def _resolve_mistral_tool_name(captured, tools):
+    """Restore hyphenated names truncated by ``\\w+`` (e.g. reviewer → github-code-reviewer)."""
+    if not captured:
+        return captured
+    names = _tool_schema_names(tools)
+    if not names or captured in names:
+        return captured
+    matches = [
+        name
+        for name in names
+        if name == captured or name.endswith(f"-{captured}") or name.endswith(f"__{captured}")
+    ]
+    if not matches:
+        return captured
+    return max(matches, key=len)
+
+
+_MISTRAL_TOOL_CALL_RE = re.compile(
+    r"\s*([A-Za-z0-9_-]+)(?:\[ARGS\])?\s*(\{.*\})\s*",
+    re.DOTALL,
+)
+_MISTRAL_TOOL_PREFIX_RE = re.compile(
+    r"^\s*[A-Za-z0-9_-]+(?:\[A(?:R(?:G(?:S)?)?)?\s*$|\[ARGS\]\s*\{?|\s*\{)",
+)
+_MISTRAL_TOOL_NAME_ONLY_RE = re.compile(r"^\s*[A-Za-z0-9_-]+\s*$")
+_KEEPALIVE_INTERVAL_S = 15
+_SSE_EMPTY_DELTA = b'data: {"choices":[{"index":0,"delta":{},"finish_reason":null}]}\n\n'
+_mistral_tool_tls = threading.local()
+
+
+def _parse_mistral_tool_text(text, tools=None):
+    """Parse a standalone Mistral ``name[ARGS]{json}`` / ``name{json}`` blob.
+
+    Returns a list of ``{"name", "arguments"}`` dicts, or None.
+    """
+    if not text or not isinstance(text, str):
+        return None
+    match = _MISTRAL_TOOL_CALL_RE.fullmatch(text.strip())
+    if not match:
+        return None
+    raw_args = match.group(2)
+    try:
+        arguments = json.loads(raw_args)
+    except json.JSONDecodeError:
+        return None
+    if not isinstance(arguments, dict):
+        return None
+    name = _resolve_mistral_tool_name(match.group(1), tools)
+    return [{"name": name, "arguments": arguments}]
+
+
+def _looks_like_mistral_tool_prefix(text) -> bool:
+    if not text or not isinstance(text, str):
+        return False
+    stripped = text.strip()
+    if not stripped:
+        return False
+    if _parse_mistral_tool_text(stripped):
+        return True
+    return bool(_MISTRAL_TOOL_PREFIX_RE.match(stripped) or _MISTRAL_TOOL_NAME_ONLY_RE.match(stripped))
+
+
+def _format_openai_tool_call(parsed, streaming=False, index=0):
+    call = {
+        "function": {
+            "name": parsed["name"],
+            "arguments": json.dumps(parsed["arguments"], ensure_ascii=False),
+        },
+        "type": "function",
+        "id": str(uuid.uuid4()),
+    }
+    if streaming:
+        call["index"] = index
+    return call
+
+
+def _held_mistral_tool_text():
+    return getattr(_mistral_tool_tls, "hold", "") or ""
+
+
+def _set_held_mistral_tool_text(text):
+    _mistral_tool_tls.hold = text or ""
+
+
+def _reset_held_mistral_tool_text():
+    _mistral_tool_tls.hold = ""
+
+
+def _patch_mistral_tool_call_regex():
+    """Accept Mistral tool calls when ``[ARGS]`` is a special token.
+
+    mlx-lm's Mistral parser expects literal ``name[ARGS]{...}`` in detokenized
+    text. Devstral encodes ``[ARGS]`` as a special token that the streaming
+    detokenizer omits, leaving ``name{...}``. Stock ``\\w+`` also drops
+    hyphens, so ``mcp-email-server__list_emails_metadata`` becomes
+    ``server__list_emails_metadata``.
+    """
+    try:
+        import regex as re
+        import mlx_lm.tool_parsers.mistral as mistral_parser
+    except ImportError:
+        return
+
+    if getattr(mistral_parser, "_turboquant_hyphen_names", False):
+        return
+
+    mistral_parser._tool_call_regex = re.compile(
+        r"\s*([A-Za-z0-9_-]+)(?:\[ARGS\])?\s*(\{.*\})",
+        re.DOTALL,
+    )
+    orig_parse = mistral_parser.parse_tool_call
+
+    def parse_tool_call(text, tools=None):
+        parsed = orig_parse(text, tools)
+        if isinstance(parsed, dict) and "name" in parsed:
+            parsed["name"] = _resolve_mistral_tool_name(parsed["name"], tools)
+        return parsed
+
+    mistral_parser.parse_tool_call = parse_tool_call
+    mistral_parser._turboquant_args_optional = True
+    mistral_parser._turboquant_hyphen_names = True
+    print("[TurboQuant] Mistral tool parser keeps hyphenated names and optional [ARGS].")
+
+
+def _patch_mistral_text_tool_promote():
+    """Treat bare ``name[ARGS]{json}`` as a tool call, not assistant text.
+
+    Devstral sometimes writes Mistral tool syntax in the normal text channel
+    with ``finish_reason=stop``. OpenClaw's promoter does not understand that
+    format, so rewrite it to OpenAI ``tool_calls`` and keep it out of content.
+    This mlx-lm build classifies tokens with SequenceStateMachine (control
+    tokens), so promotion happens in ``generate_response``.
+    """
+    try:
+        import mlx_lm.server as server
+    except ImportError:
+        return
+
+    if getattr(server.APIHandler.generate_response, "_turboquant_mistral_text_patched", False):
+        return
+
+    orig_generate_response = server.APIHandler.generate_response
+
+    def generate_response(self, text, finish_reason, *args, tool_calls=None, **kwargs):
+        if not _is_mistral_repo(getattr(self, "requested_model", "")):
+            return orig_generate_response(
+                self, text, finish_reason, *args, tool_calls=tool_calls, **kwargs
+            )
+        tool_calls = tool_calls or []
+        incoming = text or ""
+        if tool_calls:
+            _reset_held_mistral_tool_text()
+            return orig_generate_response(
+                self, text, finish_reason, *args, tool_calls=tool_calls, **kwargs
+            )
+
+        acc = _held_mistral_tool_text() + incoming
+        parsed = _parse_mistral_tool_text(acc)
+        if finish_reason in ("stop", "length"):
+            _reset_held_mistral_tool_text()
+            if parsed:
+                tool_calls = [
+                    _format_openai_tool_call(call, streaming=self.stream, index=i)
+                    for i, call in enumerate(parsed)
+                ]
+                text = ""
+                if finish_reason == "stop":
+                    finish_reason = "tool_calls"
+            else:
+                text = acc
+            return orig_generate_response(
+                self, text, finish_reason, *args, tool_calls=tool_calls, **kwargs
+            )
+
+        if parsed or _looks_like_mistral_tool_prefix(acc):
+            _set_held_mistral_tool_text(acc)
+            text = ""
+        else:
+            _reset_held_mistral_tool_text()
+            text = acc if incoming != acc else incoming
+        return orig_generate_response(
+            self, text, finish_reason, *args, tool_calls=tool_calls, **kwargs
+        )
+
+    generate_response._turboquant_mistral_text_patched = True
+    server.APIHandler.generate_response = generate_response
+    print("[TurboQuant] Mistral name[ARGS]{json} text is promoted to tool_calls.")
+
+
+def _message_text(content) -> str:
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for fragment in content:
+            if isinstance(fragment, dict):
+                parts.append(fragment.get("text") or "")
+            elif isinstance(fragment, str):
+                parts.append(fragment)
+        return "".join(parts)
+    return str(content)
+
+
+def _content_is_empty(content) -> bool:
+    if content is None or content == "":
+        return True
+    if isinstance(content, list):
+        if not content:
+            return True
+        return not any(
+            (fragment.get("text") if isinstance(fragment, dict) else fragment)
+            for fragment in content
+        )
+    return False
+
+
+def _has_tool_calls(message) -> bool:
+    tool_calls = message.get("tool_calls") if isinstance(message, dict) else None
+    return bool(tool_calls)
+
+
+def _is_empty_assistant(message) -> bool:
+    if not isinstance(message, dict) or message.get("role") != "assistant":
+        return False
+    return _content_is_empty(message.get("content")) and not _has_tool_calls(message)
+
+
+def _sanitize_chat_messages(messages):
+    """Drop empty assistants and merge consecutive same-role turns.
+
+    Mistral/Devstral chat templates reject consecutive user or assistant roles
+    and empty assistant content. OpenClaw retries after idle abort by appending
+    a duplicate user message (and dropping the empty aborted assistant), which
+    mlx-lm then 404s. Repair the transcript before apply_chat_template.
+    """
+    if not isinstance(messages, list):
+        return messages
+
+    kept = [dict(msg) for msg in messages if isinstance(msg, dict) and not _is_empty_assistant(msg)]
+    if not kept:
+        return kept
+
+    merged = [kept[0]]
+    changed = len(kept) != len(messages)
+    for msg in kept[1:]:
+        prev = merged[-1]
+        role = msg.get("role")
+        if role == prev.get("role") and role in ("user", "assistant", "system"):
+            prev["content"] = "\n".join(
+                part for part in (_message_text(prev.get("content")), _message_text(msg.get("content"))) if part
+            )
+            extra_calls = msg.get("tool_calls")
+            if extra_calls:
+                prev["tool_calls"] = list(prev.get("tool_calls") or []) + list(extra_calls)
+            changed = True
+            continue
+        merged.append(msg)
+
+    if changed:
+        import logging
+        logging.info(
+            "Sanitized Mistral chat transcript: %s -> %s messages",
+            len(messages),
+            len(merged),
+        )
+    return merged
+
+
+def _is_chat_template_error(exc) -> bool:
+    module = type(exc).__module__ or ""
+    name = type(exc).__name__
+    if "jinja2" in module or name in (
+        "TemplateError",
+        "TemplateRuntimeError",
+        "TemplateSyntaxError",
+        "UndefinedError",
+    ):
+        return True
+    msg = str(exc).lower()
+    return any(
+        needle in msg
+        for needle in (
+            "roles must alternate",
+            "assistant message must have",
+            "user message must have",
+            "only user, assistant and tool",
+            "conversation roles",
+            "chat_template",
+        )
+    )
+
+
+def _patch_mlx_lm_chat_template_compat():
+    """Sanitize transcripts, keep SSE alive while queued, ignore disconnects."""
+    import logging
+
+    try:
+        import mlx_lm.server as server
+    except ImportError:
+        return
+
+    if getattr(server.ResponseGenerator.generate, "_turboquant_chat_compat_patched", False):
+        return
+
+    force_400 = threading.local()
+    orig_generate = server.ResponseGenerator.generate
+    orig_headers = server.APIHandler._set_completion_headers
+    orig_stream_headers = server.APIHandler._set_stream_headers
+    orig_end_headers = server.APIHandler.end_headers
+    orig_handle = server.APIHandler.handle_completion
+
+    class _LockedWriter:
+        def __init__(self, wfile, lock):
+            object.__setattr__(self, "_wfile", wfile)
+            object.__setattr__(self, "_lock", lock)
+
+        def write(self, data):
+            with self._lock:
+                return self._wfile.write(data)
+
+        def flush(self):
+            with self._lock:
+                return self._wfile.flush()
+
+        def __getattr__(self, name):
+            return getattr(self._wfile, name)
+
+    def _set_completion_headers(self, status_code, *args, **kwargs):
+        if getattr(self, "_tq_stream_headers_sent", False):
+            return
+        if status_code == 404 and getattr(force_400, "value", False):
+            status_code = 400
+            force_400.value = False
+        return orig_headers(self, status_code, *args, **kwargs)
+
+    def _set_stream_headers(self, status_code=200, *args, **kwargs):
+        if getattr(self, "_tq_stream_headers_sent", False):
+            return
+        return orig_stream_headers(self, status_code, *args, **kwargs)
+
+    def end_headers(self):
+        if getattr(self, "_tq_stream_headers_sent", False):
+            return
+        orig_end_headers(self)
+        if getattr(self, "stream", False):
+            self._tq_stream_headers_sent = True
+
+    def generate(self, request, generation_args, progress_callback=None):
+        if getattr(request, "request_type", None) == "chat" and request.messages is not None:
+            request.messages = _sanitize_chat_messages(request.messages)
+        try:
+            return orig_generate(self, request, generation_args, progress_callback=progress_callback)
+        except Exception as e:
+            if _is_chat_template_error(e):
+                force_400.value = True
+            raise
+
+    def handle_completion(self, request, stop_words):
+        _reset_held_mistral_tool_text()
+        stop_ka = threading.Event()
+        write_lock = threading.Lock()
+        orig_wfile = self.wfile
+        ka_thread = None
+
+        def send_stream_headers():
+            if not getattr(self, "stream", False) or getattr(self, "_tq_stream_headers_sent", False):
+                return
+            orig_stream_headers(self, 200)
+            orig_end_headers(self)
+            self._tq_stream_headers_sent = True
+
+        def write_keepalive():
+            send_stream_headers()
+            with write_lock:
+                orig_wfile.write(_SSE_EMPTY_DELTA)
+                orig_wfile.flush()
+
+        def keepalive_loop():
+            while not stop_ka.wait(_KEEPALIVE_INTERVAL_S):
+                try:
+                    write_keepalive()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    return
+
+        try:
+            if getattr(self, "stream", False):
+                try:
+                    write_keepalive()
+                except (BrokenPipeError, ConnectionResetError, OSError):
+                    logging.info("client disconnected before stream start")
+                    return
+                self.wfile = _LockedWriter(orig_wfile, write_lock)
+                ka_thread = threading.Thread(target=keepalive_loop, daemon=True)
+                ka_thread.start()
+            return orig_handle(self, request, stop_words)
+        except (BrokenPipeError, ConnectionResetError):
+            logging.info("client disconnected during prefill")
+            return
+        finally:
+            stop_ka.set()
+            if ka_thread is not None:
+                ka_thread.join(timeout=1)
+            self.wfile = orig_wfile
+            _reset_held_mistral_tool_text()
+
+    generate._turboquant_chat_compat_patched = True
+    server.ResponseGenerator.generate = generate
+    server.APIHandler._set_completion_headers = _set_completion_headers
+    server.APIHandler._set_stream_headers = _set_stream_headers
+    server.APIHandler.end_headers = end_headers
+    server.APIHandler.handle_completion = handle_completion
+    print("[TurboQuant] Mistral chat transcripts sanitized; SSE keepalives while queued; template errors return 400.")
+
+
+def _patch_mlx_lm_tool_eos_flush():
+    """Preserve tool state when EOS maps to None so mlx-lm can flush tool_text.
+
+    mlx-lm maps EOS to ``None`` in the state machine. That last token overwrites
+    ``prev_state``, and the post-loop flush never runs. Rewrite None back to the
+    previous state so Devstral ``</s>`` still stops generation but the tool call
+    is parsed.
+    """
+    try:
+        from dataclasses import replace
+        import mlx_lm.server as server
+    except ImportError:
+        return
+
+    if getattr(server._process_control_tokens, "_turboquant_tool_eos_patched", False):
+        return
+
+    _orig = server._process_control_tokens
+
+    def _process_control_tokens(ctx, token_stream):
+        last_state = "normal"
+        for tok in _orig(ctx, token_stream):
+            if tok.state is not None:
+                last_state = tok.state
+                yield tok
+            else:
+                yield replace(tok, state=last_state)
+
+    _process_control_tokens._turboquant_tool_eos_patched = True
+    server._process_control_tokens = _process_control_tokens
+    print("[TurboQuant] mlx-lm keeps tool state through EOS so tool calls flush.")
+
+
+def _patch_mlx_lm_tokenizer_config():
+    """Patch mlx_lm load paths with model-family tokenizer defaults."""
+    try:
+        import mlx_lm
+        import mlx_lm.tokenizer_utils as tok_utils
+        import mlx_lm.utils as utils
+    except ImportError:
+        return
+
+    if not getattr(utils.load, "_turboquant_mistral_regex_patched", False):
+        _orig_load = utils.load
+
+        def load(path_or_hf_repo, tokenizer_config=None, *args, **kwargs):
+            tokenizer_config = _prepare_tokenizer_config(path_or_hf_repo, tokenizer_config)
+            return _orig_load(path_or_hf_repo, tokenizer_config, *args, **kwargs)
+
+        load._turboquant_mistral_regex_patched = True
+        utils.load = load
+        mlx_lm.load = load
+
+        _orig_sharded_load = utils.sharded_load
+
+        def sharded_load(*args, **kwargs):
+            repo = args[0] if args else kwargs.get("repo")
+            kwargs["tokenizer_config"] = _prepare_tokenizer_config(
+                repo, kwargs.get("tokenizer_config")
+            )
+            return _orig_sharded_load(*args, **kwargs)
+
+        sharded_load._turboquant_mistral_regex_patched = True
+        utils.sharded_load = sharded_load
+
+    if not getattr(tok_utils.load, "_turboquant_mistral_regex_patched", False):
+        _orig_tok_load = tok_utils.load
+
+        def load_tokenizer(model_path, tokenizer_config_extra=None, eos_token_ids=None):
+            extra = _prepare_tokenizer_config(model_path, tokenizer_config_extra)
+            return _orig_tok_load(model_path, extra, eos_token_ids)
+
+        load_tokenizer._turboquant_mistral_regex_patched = True
+        tok_utils.load = load_tokenizer
+
+    _patch_mistral_tool_call_regex()
+    _patch_mistral_text_tool_promote()
+    _patch_mlx_lm_tool_eos_flush()
+    _patch_mlx_lm_chat_template_compat()
+
+
 def apply_turboquant_cache(model=None, k_theta_bits: int = 8, k_radius_bits: int = 8, v_theta_bits: int = 3, v_radius_bits: int = 8, fp16_sink_size: int = 128):
     try:
         import mlx_lm.models.cache as cache_module
     except ImportError:
         print("[TurboQuant] Ошибка: mlx-lm не установлен.")
         return
-        
+
+    _patch_mlx_lm_tokenizer_config()
+
     class PatchedCache(TurboQuantKVCache):
         def __init__(self, head_dim: int = 0, n_kv_heads: int = 0, is_boundary: bool = False, **kwargs):
             super().__init__(

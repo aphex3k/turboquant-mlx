@@ -1,5 +1,6 @@
 import mlx.core as mx
-from mlx_lm import load, generate
+import mlx_lm
+from mlx_lm import generate
 from turboquant_mlx.plugins.cache_plugin import apply_turboquant_cache
 import traceback
 
@@ -9,6 +10,9 @@ def main():
     ]
     
     results = {}
+
+    # Patch before load so tokenizer_config gets family-specific defaults
+    apply_turboquant_cache(k_theta_bits=8, v_theta_bits=3, fp16_sink_size=64)
     
     for model_name in models:
         print(f"\n=================================================")
@@ -16,11 +20,8 @@ def main():
         print(f"=================================================")
         
         try:
-            # Загрузка
-            model, tokenizer = load(model_name)
-            
-            # Внедрение компрессии с системным префиксом 64 токена
-            apply_turboquant_cache(model, k_theta_bits=8, v_theta_bits=3, fp16_sink_size=64)
+            # Загрузка (uses patched mlx_lm.load)
+            model, tokenizer = mlx_lm.load(model_name)
             
             # Внедрение SSD-стриминга весов (Layer-by-Layer Evaluation)
             import types
